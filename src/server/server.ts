@@ -4,6 +4,8 @@ import { WebSocketServer, WebSocket } from 'ws';
 import { spawn, ChildProcess } from 'child_process';
 import * as path from 'path';
 import * as fs from 'fs';
+import cors from 'cors';
+import rateLimit from 'express-rate-limit';
 
 export interface ServerStatus {
   running: boolean;
@@ -28,6 +30,14 @@ interface ClientMessage {
   data: any;
 }
 
+interface ApiOptions {
+  cors?: boolean;
+  rateLimit?: boolean;
+  apiKey?: string;
+  maxRequests?: number;
+  windowMs?: number;
+}
+
 export class ServerManager {
   public readonly app: express.Application;
   public readonly httpServer: Server;
@@ -38,8 +48,17 @@ export class ServerManager {
   private logBuffer: LogEntry[] = [];
   private maxLogEntries = 1000;
   public startTime: Date | null = null;
+  private apiOptions: ApiOptions;
 
-  constructor(private port: number = 3000) {
+  constructor(private port: number = 3000, options: ApiOptions = {}) {
+    this.apiOptions = {
+      cors: options.cors ?? true,
+      rateLimit: options.rateLimit ?? true,
+      apiKey: options.apiKey,
+      maxRequests: options.maxRequests ?? 100,
+      windowMs: options.windowMs ?? 15 * 60 * 1000 // 15 minutes
+    };
+
     this.status = {
       running: false,
       port: this.port,
@@ -58,7 +77,38 @@ export class ServerManager {
   }
 
   private setupMiddleware(): void {
-    this.app.use(express.json());
+    // CORS support
+    if (this.apiOptions.cors) {
+      this.app.use(cors());
+    }
+
+    // Rate limiting
+    if (this.apiOptions.rateLimit) {
+      const limiter = rateLimit({
+        windowMs: this.apiOptions.windowMs!,
+        max: this.apiOptions.maxRequests!,
+        message: { error: 'Demasiadas solicitudes, intenta más tarde' },
+        standardHeaders: true,
+        legacyHeaders: false,
+      });
+      this.app.use('/api/', limiter);
+    }
+
+    // JSON body parser
+    this.app.use(express.json({ limit: '10mb' }));
+
+    // API key authentication (optional)
+    if (this.apiOptions.apiKey) {
+      this.app.use('/api/', (req: Request, res: Response, next: NextFunction) => {
+        const apiKey = req.headers['x-api-key'];
+        if (!apiKey || apiKey !== this.apiOptions.apiKey) {
+          return res.status(401).json({ error: 'API key inválida o faltante' });
+        }
+        next();
+      });
+    }
+
+    // Request logging
     this.app.use((req: Request, res: Response, next: NextFunction) => {
       const start = Date.now();
       res.on('finish', () => {
@@ -67,12 +117,34 @@ export class ServerManager {
       });
       next();
     });
+
+    // Response formatting middleware
+    this.app.use((req: Request, res: Response, next: NextFunction) => {
+      const originalJson = res.json.bind(res);
+      (res as any).json = (body: any) => {
+        // Add API metadata to responses
+        if (body && typeof body === 'object' && !Array.isArray(body)) {
+          body._meta = {
+            timestamp: new Date().toISOString(),
+            api: 'vscode-server-ui',
+            version: '1.0.0'
+          };
+        }
+        return originalJson(body);
+      };
+      next();
+    });
   }
 
   private setupRoutes(): void {
     // Health check
     this.app.get('/health', (req: Request, res: Response) => {
-      res.json({ status: 'ok', timestamp: new Date().toISOString() });
+      res.json({ 
+        status: 'ok', 
+        timestamp: new Date().toISOString(),
+        uptime: process.uptime(),
+        memory: process.memoryUsage()
+      });
     });
 
     // API documentation
@@ -80,6 +152,9 @@ export class ServerManager {
       res.json({
         name: 'VSCode Server UI API',
         version: '1.0.0',
+        description: 'API REST para gestionar servidores Node.js',
+        authentication: this.apiOptions.apiKey ? 'x-api-key header' : 'none',
+        rateLimit: this.apiOptions.rateLimit ? `${this.apiOptions.maxRequests} requests/${this.apiOptions.windowMs}ms` : 'disabled',
         endpoints: {
           health: 'GET /health',
           status: 'GET /api/status',
@@ -87,12 +162,18 @@ export class ServerManager {
           errors: 'GET /api/errors',
           connections: 'GET /api/connections',
           process: 'GET /api/process',
+          metrics: 'GET /api/metrics',
           start: 'POST /api/start {scriptPath}',
           stop: 'POST /api/stop',
           restart: 'POST /api/restart {scriptPath}',
           port: 'POST /api/port {port}',
           clearLogs: 'POST /api/logs/clear',
-          clearErrors: 'POST /api/errors/clear'
+          clearErrors: 'POST /api/errors/clear',
+          execute: 'POST /api/execute {command, args}'
+        },
+        websocket: {
+          url: `ws://localhost:${this.port}`,
+          messages: ['status', 'logs', 'error', 'connection', 'portChanged']
         }
       });
     });
@@ -137,13 +218,30 @@ export class ServerManager {
         running: true,
         pid: this.childProcess.pid,
         uptime: this.startTime ? Date.now() - this.startTime.getTime() : null,
-        startTime: this.startTime?.toISOString()
+        startTime: this.startTime?.toISOString(),
+        memory: process.memoryUsage(),
+        cpu: process.cpuUsage()
+      });
+    });
+
+    // Get metrics
+    this.app.get('/api/metrics', (req: Request, res: Response) => {
+      res.json({
+        requests: this.logBuffer.length,
+        errors: this.status.errors.length,
+        connections: this.status.connections,
+        uptime: this.startTime ? Date.now() - this.startTime.getTime() : null,
+        memory: process.memoryUsage(),
+        cpu: process.cpuUsage()
       });
     });
 
     // Start server
     this.app.post('/api/start', (req: Request, res: Response) => {
       try {
+        if (!req.body.scriptPath) {
+          return res.status(400).json({ success: false, error: 'scriptPath es requerido' });
+        }
         const result = this.startServer(req.body.scriptPath);
         res.json(result);
       } catch (err: any) {
@@ -164,6 +262,9 @@ export class ServerManager {
     // Restart server
     this.app.post('/api/restart', (req: Request, res: Response) => {
       try {
+        if (!req.body.scriptPath) {
+          return res.status(400).json({ success: false, error: 'scriptPath es requerido' });
+        }
         const scriptPath = req.body.scriptPath;
         this.stopServer();
         setTimeout(() => {
@@ -204,18 +305,87 @@ export class ServerManager {
       res.json({ success: true, message: 'Errores limpiados' });
     });
 
+    // Execute command (for advanced users)
+    this.app.post('/api/execute', (req: Request, res: Response) => {
+      const { command, args } = req.body;
+      if (!command) {
+        return res.status(400).json({ success: false, error: 'command es requerido' });
+      }
+
+      // Only allow safe commands
+      const allowedCommands = ['start', 'stop', 'restart', 'status', 'logs', 'errors'];
+      if (!allowedCommands.includes(command)) {
+        return res.status(400).json({ success: false, error: 'Comando no permitido' });
+      }
+
+      try {
+        let result: any;
+        switch (command) {
+          case 'start':
+            result = this.startServer(args?.scriptPath);
+            break;
+          case 'stop':
+            result = this.stopServer();
+            break;
+          case 'restart':
+            this.stopServer();
+            setTimeout(() => {
+              result = this.startServer(args?.scriptPath);
+              res.json(result);
+            }, 500);
+            return;
+          case 'status':
+            result = this.getStatus();
+            break;
+          case 'logs':
+            result = { logs: this.logBuffer.slice(-100), total: this.logBuffer.length };
+            break;
+          case 'errors':
+            result = { errors: this.status.errors, total: this.status.errors.length };
+            break;
+          default:
+            return res.status(400).json({ success: false, error: 'Comando no reconocido' });
+        }
+        res.json(result);
+      } catch (err: any) {
+        res.status(500).json({ success: false, error: err.message });
+      }
+    });
+
     // Serve static dashboard
     this.app.use(express.static(path.join(__dirname, '../../dist/webview')));
 
     // 404 handler
     this.app.use((req: Request, res: Response) => {
-      res.status(404).json({ error: 'Endpoint no encontrado' });
+      res.status(404).json({ 
+        error: 'Endpoint no encontrado',
+        availableEndpoints: [
+          'GET /health',
+          'GET /api',
+          'GET /api/status',
+          'GET /api/logs',
+          'GET /api/errors',
+          'GET /api/connections',
+          'GET /api/process',
+          'GET /api/metrics',
+          'POST /api/start',
+          'POST /api/stop',
+          'POST /api/restart',
+          'POST /api/port',
+          'POST /api/logs/clear',
+          'POST /api/errors/clear',
+          'POST /api/execute'
+        ]
+      });
     });
 
     // Error handler
     this.app.use((err: Error, req: Request, res: Response, next: NextFunction) => {
       this.addLog('error', `API Error: ${err.message}`, 'http');
-      res.status(500).json({ error: err.message });
+      res.status(500).json({ 
+        error: err.message,
+        timestamp: new Date().toISOString()
+      });
     });
   }
 

@@ -72,16 +72,52 @@ npm run compile
 
 ## API Endpoints
 
+### Autenticación (opcional)
+Si configuras una API key, envíala en el header `x-api-key`.
+
+### Rate Limiting
+Por defecto: 100 requests cada 15 minutos. Configurable via `ApiOptions`.
+
 | Método | Ruta | Descripción |
 |--------|------|-------------|
-| GET | `/health` | Health check |
+| GET | `/health` | Health check con uptime y memoria |
+| GET | `/api` | Documentación completa de la API |
 | GET | `/api/status` | Estado completo del servidor |
 | GET | `/api/logs` | Logs (query: `limit`, `level`) |
+| GET | `/api/errors` | Lista de errores |
+| GET | `/api/connections` | Conexiones activas |
+| GET | `/api/process` | Info del proceso (PID, uptime, memoria, CPU) |
+| GET | `/api/metrics` | Métricas agregadas |
 | POST | `/api/start` | Iniciar servidor (`{scriptPath}`) |
 | POST | `/api/stop` | Detener servidor |
-| POST | `/api/restart` | Reiniciar servidor |
+| POST | `/api/restart` | Reiniciar servidor (`{scriptPath}`) |
 | POST | `/api/port` | Cambiar puerto (`{port}`) |
 | POST | `/api/logs/clear` | Limpiar logs |
+| POST | `/api/errors/clear` | Limpiar errores |
+| POST | `/api/execute` | Ejecutar comando (`{command, args}`) |
+
+### WebSocket
+- **URL**: `ws://localhost:3000`
+- **Mensajes**: `status`, `logs`, `error`, `connection`, `portChanged`
+
+### Ejemplos de uso
+
+```bash
+# Obtener estado
+curl http://localhost:3000/api/status
+
+# Obtener logs filtrados
+curl "http://localhost:3000/api/logs?limit=50&level=error"
+
+# Iniciar servidor
+curl -X POST http://localhost:3000/api/start \
+  -H "Content-Type: application/json" \
+  -d '{"scriptPath": "/path/to/server.js"}'
+
+# Con API key
+curl http://localhost:3000/api/status \
+  -H "x-api-key: tu-api-key"
+```
 
 ## Desarrollo
 
