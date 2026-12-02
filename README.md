@@ -78,6 +78,8 @@ Si configuras una API key, envíala en el header `x-api-key`.
 ### Rate Limiting
 Por defecto: 100 requests cada 15 minutos. Configurable via `ApiOptions`.
 
+### Endpoints de Sistema
+
 | Método | Ruta | Descripción |
 |--------|------|-------------|
 | GET | `/health` | Health check con uptime y memoria |
@@ -96,6 +98,33 @@ Por defecto: 100 requests cada 15 minutos. Configurable via `ApiOptions`.
 | POST | `/api/errors/clear` | Limpiar errores |
 | POST | `/api/execute` | Ejecutar comando (`{command, args}`) |
 
+### CRUD Users (SQLite)
+
+| Método | Ruta | Descripción |
+|--------|------|-------------|
+| GET | `/api/users` | Listar usuarios (`?limit=&offset=`) |
+| GET | `/api/users/:id` | Obtener usuario por ID |
+| POST | `/api/users` | Crear usuario (`{name, email, role}`) |
+| PUT | `/api/users/:id` | Actualizar usuario (`{name?, email?, role?}`) |
+| DELETE | `/api/users/:id` | Eliminar usuario |
+
+### CRUD Items (SQLite)
+
+| Método | Ruta | Descripción |
+|--------|------|-------------|
+| GET | `/api/items` | Listar items (`?limit=&offset=&inStock=`) |
+| GET | `/api/items/:id` | Obtener item por ID |
+| POST | `/api/items` | Crear item (`{title, description?, price?, in_stock?}`) |
+| PUT | `/api/items/:id` | Actualizar item (`{title?, description?, price?, in_stock?}`) |
+| DELETE | `/api/items/:id` | Eliminar item |
+
+### Base de Datos
+
+| Método | Ruta | Descripción |
+|--------|------|-------------|
+| GET | `/api/db/stats` | Estadísticas de la base de datos |
+| GET | `/api/db/logs` | Logs de API desde SQLite (`?limit=`) |
+
 ### WebSocket
 - **URL**: `ws://localhost:3000`
 - **Mensajes**: `status`, `logs`, `error`, `connection`, `portChanged`
@@ -113,6 +142,28 @@ curl "http://localhost:3000/api/logs?limit=50&level=error"
 curl -X POST http://localhost:3000/api/start \
   -H "Content-Type: application/json" \
   -d '{"scriptPath": "/path/to/server.js"}'
+
+# CRUD Users - Listar
+curl http://localhost:3000/api/users
+
+# CRUD Users - Crear
+curl -X POST http://localhost:3000/api/users \
+  -H "Content-Type: application/json" \
+  -d '{"name": "John Doe", "email": "john@example.com", "role": "user"}'
+
+# CRUD Users - Actualizar
+curl -X PUT http://localhost:3000/api/users/1 \
+  -H "Content-Type: application/json" \
+  -d '{"name": "John Updated"}'
+
+# CRUD Users - Eliminar
+curl -X DELETE http://localhost:3000/api/users/1
+
+# CRUD Items - Listar con filtro
+curl "http://localhost:3000/api/items?inStock=true"
+
+# Estadísticas de BD
+curl http://localhost:3000/api/db/stats
 
 # Con API key
 curl http://localhost:3000/api/status \

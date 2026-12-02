@@ -6,6 +6,7 @@ import * as path from 'path';
 import * as fs from 'fs';
 import cors from 'cors';
 import rateLimit from 'express-rate-limit';
+import { DatabaseManager } from './database';
 
 export interface ServerStatus {
   running: boolean;
@@ -49,6 +50,7 @@ export class ServerManager {
   private maxLogEntries = 1000;
   public startTime: Date | null = null;
   private apiOptions: ApiOptions;
+  public db: DatabaseManager;
 
   constructor(private port: number = 3000, options: ApiOptions = {}) {
     this.apiOptions = {
@@ -70,6 +72,9 @@ export class ServerManager {
     this.app = express();
     this.httpServer = createServer(this.app);
     this.wss = new WebSocketServer({ server: this.httpServer });
+
+    // Initialize database
+    this.db = new DatabaseManager();
 
     this.setupMiddleware();
     this.setupRoutes();
@@ -151,8 +156,8 @@ export class ServerManager {
     this.app.get('/api', (req: Request, res: Response) => {
       res.json({
         name: 'VSCode Server UI API',
-        version: '1.0.0',
-        description: 'API REST para gestionar servidores Node.js',
+        version: '1.1.0',
+        description: 'API REST para gestionar servidores Node.js con soporte SQLite CRUD',
         authentication: this.apiOptions.apiKey ? 'x-api-key header' : 'none',
         rateLimit: this.apiOptions.rateLimit ? `${this.apiOptions.maxRequests} requests/${this.apiOptions.windowMs}ms` : 'disabled',
         endpoints: {
@@ -169,7 +174,25 @@ export class ServerManager {
           port: 'POST /api/port {port}',
           clearLogs: 'POST /api/logs/clear',
           clearErrors: 'POST /api/errors/clear',
-          execute: 'POST /api/execute {command, args}'
+          execute: 'POST /api/execute {command, args}',
+          users: {
+            list: 'GET /api/users?limit=<n>&offset=<n>',
+            get: 'GET /api/users/:id',
+            create: 'POST /api/users {name, email, role}',
+            update: 'PUT /api/users/:id {name?, email?, role?}',
+            delete: 'DELETE /api/users/:id'
+          },
+          items: {
+            list: 'GET /api/items?limit=<n>&offset=<n>&inStock=<true|false>',
+            get: 'GET /api/items/:id',
+            create: 'POST /api/items {title, description?, price?, in_stock?}',
+            update: 'PUT /api/items/:id {title?, description?, price?, in_stock?}',
+            delete: 'DELETE /api/items/:id'
+          },
+          database: {
+            stats: 'GET /api/db/stats',
+            logs: 'GET /api/db/logs?limit=<n>'
+          }
         },
         websocket: {
           url: `ws://localhost:${this.port}`,
@@ -352,6 +375,194 @@ export class ServerManager {
       }
     });
 
+    // ==================== CRUD USERS ====================
+
+    // Get all users
+    this.app.get('/api/users', async (req: Request, res: Response) => {
+      try {
+        const limit = parseInt(req.query.limit as string) || 100;
+        const offset = parseInt(req.query.offset as string) || 0;
+        const users = await this.db.getUsers(limit, offset);
+        res.json({ users, total: users.length });
+      } catch (err: any) {
+        res.status(500).json({ error: err.message });
+      }
+    });
+
+    // Get user by ID
+    this.app.get('/api/users/:id', async (req: Request, res: Response) => {
+      try {
+        const id = parseInt(req.params.id);
+        const user = await this.db.getUserById(id);
+        if (!user) {
+          return res.status(404).json({ error: 'Usuario no encontrado' });
+        }
+        res.json(user);
+      } catch (err: any) {
+        res.status(500).json({ error: err.message });
+      }
+    });
+
+    // Create user
+    this.app.post('/api/users', async (req: Request, res: Response) => {
+      try {
+        const { name, email, role } = req.body;
+        if (!name || !email) {
+          return res.status(400).json({ error: 'name y email son requeridos' });
+        }
+
+        // Check if email already exists
+        const existing = await this.db.getUserByEmail(email);
+        if (existing) {
+          return res.status(409).json({ error: 'Email ya registrado' });
+        }
+
+        const user = await this.db.createUser({ name, email, role: role || 'user' });
+        res.status(201).json(user);
+      } catch (err: any) {
+        res.status(500).json({ error: err.message });
+      }
+    });
+
+    // Update user
+    this.app.put('/api/users/:id', async (req: Request, res: Response) => {
+      try {
+        const id = parseInt(req.params.id);
+        const { name, email, role } = req.body;
+        
+        const user = await this.db.updateUser(id, { name, email, role });
+        if (!user) {
+          return res.status(404).json({ error: 'Usuario no encontrado' });
+        }
+        
+        res.json(user);
+      } catch (err: any) {
+        res.status(500).json({ error: err.message });
+      }
+    });
+
+    // Delete user
+    this.app.delete('/api/users/:id', async (req: Request, res: Response) => {
+      try {
+        const id = parseInt(req.params.id);
+        const deleted = await this.db.deleteUser(id);
+        
+        if (!deleted) {
+          return res.status(404).json({ error: 'Usuario no encontrado' });
+        }
+        
+        res.json({ success: true, message: 'Usuario eliminado' });
+      } catch (err: any) {
+        res.status(500).json({ error: err.message });
+      }
+    });
+
+    // ==================== CRUD ITEMS ====================
+
+    // Get all items
+    this.app.get('/api/items', async (req: Request, res: Response) => {
+      try {
+        const limit = parseInt(req.query.limit as string) || 100;
+        const offset = parseInt(req.query.offset as string) || 0;
+        const inStock = req.query.inStock !== undefined ? req.query.inStock === 'true' : undefined;
+        const items = await this.db.getItems(limit, offset, inStock);
+        res.json({ items, total: items.length });
+      } catch (err: any) {
+        res.status(500).json({ error: err.message });
+      }
+    });
+
+    // Get item by ID
+    this.app.get('/api/items/:id', async (req: Request, res: Response) => {
+      try {
+        const id = parseInt(req.params.id);
+        const item = await this.db.getItemById(id);
+        if (!item) {
+          return res.status(404).json({ error: 'Item no encontrado' });
+        }
+        res.json(item);
+      } catch (err: any) {
+        res.status(500).json({ error: err.message });
+      }
+    });
+
+    // Create item
+    this.app.post('/api/items', async (req: Request, res: Response) => {
+      try {
+        const { title, description, price, in_stock } = req.body;
+        if (!title) {
+          return res.status(400).json({ error: 'title es requerido' });
+        }
+
+        const item = await this.db.createItem({
+          title,
+          description: description || '',
+          price: price || 0,
+          in_stock: in_stock !== undefined ? in_stock : true
+        });
+        
+        res.status(201).json(item);
+      } catch (err: any) {
+        res.status(500).json({ error: err.message });
+      }
+    });
+
+    // Update item
+    this.app.put('/api/items/:id', async (req: Request, res: Response) => {
+      try {
+        const id = parseInt(req.params.id);
+        const { title, description, price, in_stock } = req.body;
+        
+        const item = await this.db.updateItem(id, { title, description, price, in_stock });
+        if (!item) {
+          return res.status(404).json({ error: 'Item no encontrado' });
+        }
+        
+        res.json(item);
+      } catch (err: any) {
+        res.status(500).json({ error: err.message });
+      }
+    });
+
+    // Delete item
+    this.app.delete('/api/items/:id', async (req: Request, res: Response) => {
+      try {
+        const id = parseInt(req.params.id);
+        const deleted = await this.db.deleteItem(id);
+        
+        if (!deleted) {
+          return res.status(404).json({ error: 'Item no encontrado' });
+        }
+        
+        res.json({ success: true, message: 'Item eliminado' });
+      } catch (err: any) {
+        res.status(500).json({ error: err.message });
+      }
+    });
+
+    // ==================== DATABASE STATS ====================
+
+    // Get database statistics
+    this.app.get('/api/db/stats', async (req: Request, res: Response) => {
+      try {
+        const stats = await this.db.getStats();
+        res.json(stats);
+      } catch (err: any) {
+        res.status(500).json({ error: err.message });
+      }
+    });
+
+    // Get API logs from database
+    this.app.get('/api/db/logs', async (req: Request, res: Response) => {
+      try {
+        const limit = parseInt(req.query.limit as string) || 100;
+        const logs = await this.db.getApiLogs(limit);
+        res.json({ logs, total: logs.length });
+      } catch (err: any) {
+        res.status(500).json({ error: err.message });
+      }
+    });
+
     // Serve static dashboard
     this.app.use(express.static(path.join(__dirname, '../../dist/webview')));
 
@@ -374,7 +585,19 @@ export class ServerManager {
           'POST /api/port',
           'POST /api/logs/clear',
           'POST /api/errors/clear',
-          'POST /api/execute'
+          'POST /api/execute',
+          'GET /api/users',
+          'GET /api/users/:id',
+          'POST /api/users',
+          'PUT /api/users/:id',
+          'DELETE /api/users/:id',
+          'GET /api/items',
+          'GET /api/items/:id',
+          'POST /api/items',
+          'PUT /api/items/:id',
+          'DELETE /api/items/:id',
+          'GET /api/db/stats',
+          'GET /api/db/logs'
         ]
       });
     });
@@ -509,6 +732,15 @@ export class ServerManager {
       return { success: true, message: 'Servidor detenido' };
     } catch (err: any) {
       return { success: false, message: err.message };
+    }
+  }
+
+  public cleanup(): void {
+    try {
+      this.db.close();
+      this.addLog('info', 'Base de datos cerrada', 'manager');
+    } catch (err: any) {
+      this.addLog('error', `Error cerrando base de datos: ${err.message}`, 'manager');
     }
   }
 
