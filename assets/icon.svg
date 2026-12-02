@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" style="stop-color:#1e1e1e"/>
+      <stop offset="100%" style="stop-color:#2d2d2d"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" style="stop-color:#007acc"/>
+      <stop offset="100%" style="stop-color:#1177bb"/>
+    </linearGradient>
+    <linearGradient id="green" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" style="stop-color:#4ec9b0"/>
+      <stop offset="100%" style="stop-color:#3da892"/>
+    </linearGradient>
+  </defs>
+  <!-- Background -->
+  <rect width="128" height="128" rx="20" fill="url(#bg)"/>
+  <!-- Server rack body -->
+  <rect x="28" y="24" width="72" height="80" rx="8" fill="none" stroke="url(#accent)" stroke-width="4"/>
+  <!-- Server slots -->
+  <rect x="38" y="36" width="52" height="16" rx="3" fill="#3d3d3d"/>
+  <rect x="38" y="56" width="52" height="16" rx="3" fill="#3d3d3d"/>
+  <rect x="38" y="76" width="52" height="16" rx="3" fill="#3d3d3d"/>
+  <!-- Status LEDs -->
+  <circle cx="48" cy="44" r="4" fill="url(#green)"/>
+  <circle cx="48" cy="64" r="4" fill="url(#green)"/>
+  <circle cx="48" cy="84" r="4" fill="#ff6b6b"/>
+  <!-- Ventilation lines -->
+  <line x1="58" y1="40" x2="82" y2="40" stroke="#555" stroke-width="2" stroke-linecap="round"/>
+  <line x1="58" y1="44" x2="82" y2="44" stroke="#555" stroke-width="2" stroke-linecap="round"/>
+  <line x1="58" y1="60" x2="82" y2="60" stroke="#555" stroke-width="2" stroke-linecap="round"/>
+  <line x1="58" y1="64" x2="82" y2="64" stroke="#555" stroke-width="2" stroke-linecap="round"/>
+  <line x1="58" y1="80" x2="82" y2="80" stroke="#555" stroke-width="2" stroke-linecap="round"/>
+  <line x1="58" y1="84" x2="82" y2="84" stroke="#555" stroke-width="2" stroke-linecap="round"/>
+  <!-- Power indicator -->
+  <circle cx="64" cy="112" r="3" fill="url(#accent)"/>
+</svg>

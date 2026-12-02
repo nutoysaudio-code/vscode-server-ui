@@ -1,0 +1,165 @@
+# VSCode Server UI
+
+![Icon](assets/icon.png)
+
+Interfaz gráfica para controlar un servidor Node.js desde Visual Studio Code. Incluye dashboard con estado en tiempo real, logs, errores, conexiones, y botones para iniciar/detener/reiniciar el servidor y cambiar el puerto.
+
+## Características
+
+- **Dashboard visual** en panel lateral (WebView) con métricas en tiempo real
+- **Estado del servidor**: running/stopped, PID, uptime, puerto
+- **Logs en vivo** con filtrado por nivel (info, warn, error, debug)
+- **Panel de errores** separado para acceso rápido
+- **Conexiones WebSocket** activas
+- **Controles**: Iniciar, Detener, Reiniciar, Cambiar puerto, Limpiar logs
+- **Polling configurable** (por defecto 2s) vía REST API
+- **Auto-inicio opcional** al activar la extensión
+- **Atajos de teclado**: `Ctrl+Alt+S` (start), `Ctrl+Alt+X` (stop), `Ctrl+Alt+R` (restart)
+
+## Instalación
+
+### Desde el archivo .vsix
+
+```bash
+code --install-extension releases/vscode-server-ui-0.1.0.vsix
+```
+
+### Desde el código
+
+```bash
+cd vscode-server-ui
+npm install
+npm run compile
+```
+
+## Uso
+
+1. Abre la vista "Server UI" en la barra de actividad (icono de servidor)
+2. Configura la ruta al script del servidor en settings (`serverUI.serverPath`)
+3. Pulsa "Iniciar" o usa `Ctrl+Alt+S`
+4. El dashboard mostrará estado, logs, errores y conexiones en tiempo real
+
+### Configuración
+
+| Setting | Default | Descripción |
+|---------|---------|-------------|
+| `serverUI.serverPath` | `${workspaceFolder}/server.js` | Ruta al script Node.js a gestionar |
+| `serverUI.port` | `3000` | Puerto del dashboard/API |
+| `serverUI.pollInterval` | `2000` | Intervalo de polling en ms |
+| `serverUI.autoStart` | `false` | Iniciar automáticamente al activar |
+
+## Arquitectura
+
+```
+┌─────────────────┐     HTTP REST + Polling      ┌──────────────────┐
+│  VS Code Ext    │ ◄──────────────────────────► │  Dashboard Server │
+│  (WebView UI)   │                               │  (Express + WS)  │
+└─────────────────┘                               └────────┬─────────┘
+                                                           │ spawn
+                                                           ▼
+                                                  ┌──────────────────┐
+                                                  │  Demo App        │
+                                                  │  (tu servidor)   │
+                                                  └──────────────────┘
+```
+
+### Componentes
+
+- **Extension (`src/extension.ts`)**: Comando, WebView, polling, comunicación
+- **Dashboard Server (`src/server/server.ts`)**: Express + WebSocket, API REST, gestor de procesos
+- **WebView (`src/webview/dashboard.ts`)**: UI reactiva vanilla TS, tabs, métricas, logs
+- **Demo App (`demo-app.js`)**: Servidor de ejemplo que genera logs variados
+
+## API Endpoints
+
+| Método | Ruta | Descripción |
+|--------|------|-------------|
+| GET | `/health` | Health check |
+| GET | `/api/status` | Estado completo del servidor |
+| GET | `/api/logs` | Logs (query: `limit`, `level`) |
+| POST | `/api/start` | Iniciar servidor (`{scriptPath}`) |
+| POST | `/api/stop` | Detener servidor |
+| POST | `/api/restart` | Reiniciar servidor |
+| POST | `/api/port` | Cambiar puerto (`{port}`) |
+| POST | `/api/logs/clear` | Limpiar logs |
+
+## Desarrollo
+
+```bash
+# Compilar TypeScript
+npm run compile
+
+# Watch mode
+npm run watch
+
+# Lint
+npm run lint
+
+# Empaquetar .vsix
+npm run package
+
+# Ejecutar servidor demo standalone
+npm run server
+
+# Convertir icono SVG a PNG
+node convert-icon.js
+```
+
+## Estructura
+
+```
+vscode-server-ui/
+├── src/
+│   ├── extension.ts          # Entry point extensión
+│   ├── server/
+│   │   └── server.ts         # Dashboard server (Express + WS)
+│   └── webview/
+│       ├── dashboard.ts      # WebView logic
+│       └── dashboard.css     # Estilos
+├── server.js                 # Demo manager (JS compilado)
+├── demo-app.js               # App demo a gestionar
+├── dist/                     # Compilado (gitignored)
+├── assets/
+│   ├── icon.svg              # Icono fuente (SVG)
+│   ├── icon.png              # Icono para marketplace
+│   └── activity-icon.svg     # Icono barra actividad
+├── releases/                 # Archivos .vsix compilados
+├── package.json
+├── tsconfig.json
+└── .vscodeignore
+```
+
+## Publicar
+
+```bash
+npm run compile
+vsce package
+# Sube el .vsix al marketplace
+```
+
+## Licencia
+
+MIT
+
+## Créditos
+
+**Autor**: Martin Alejandro Oviedo  
+**Organización**: NuToys Audio  
+**Repositorio**: [github.com/nutoysaudio-code/vscode-server-ui](https://github.com/nutoysaudio-code/vscode-server-ui)
+
+### Tecnologías utilizadas
+
+- [Visual Studio Code Extension API](https://code.visualstudio.com/api)
+- [Express.js](https://expressjs.com/) - Framework web para el dashboard
+- [WebSocket (ws)](https://ws.readthedocs.io/) - Comunicación en tiempo real
+- [TypeScript](https://www.typescriptlang.org/) - Lenguaje principal
+- [Node.js](https://nodejs.org/) - Runtime
+
+### Agradecimientos
+
+- Gracias a la comunidad de VS Code por las APIs y herramientas
+- Expresiones de gratitud a todos los contribuidores del proyecto
+
+---
+
+Desarrollado con ❤️ para la comunidad de desarrollo web

@@ -1,0 +1,435 @@
+import express, { Request, Response, NextFunction } from 'express';
+import { createServer, Server } from 'http';
+import { WebSocketServer, WebSocket } from 'ws';
+import { spawn, ChildProcess } from 'child_process';
+import * as path from 'path';
+import * as fs from 'fs';
+
+export interface ServerStatus {
+  running: boolean;
+  pid?: number;
+  port: number;
+  uptime?: number;
+  startTime?: string;  // ISO string for JSON serialization
+  connections: number;
+  errors: string[];
+  logs: LogEntry[];
+}
+
+export interface LogEntry {
+  timestamp: Date;
+  level: 'info' | 'warn' | 'error' | 'debug';
+  message: string;
+  source?: string;
+}
+
+interface ClientMessage {
+  type: 'status' | 'logs' | 'error' | 'connection' | 'portChanged';
+  data: any;
+}
+
+export class ServerManager {
+  public readonly app: express.Application;
+  public readonly httpServer: Server;
+  public readonly wss: WebSocketServer;
+  public childProcess: ChildProcess | null = null;
+  public status: ServerStatus;
+  private clients: Set<WebSocket> = new Set();
+  private logBuffer: LogEntry[] = [];
+  private maxLogEntries = 1000;
+  public startTime: Date | null = null;
+
+  constructor(private port: number = 3000) {
+    this.status = {
+      running: false,
+      port: this.port,
+      connections: 0,
+      errors: [],
+      logs: []
+    };
+
+    this.app = express();
+    this.httpServer = createServer(this.app);
+    this.wss = new WebSocketServer({ server: this.httpServer });
+
+    this.setupMiddleware();
+    this.setupRoutes();
+    this.setupWebSocket();
+  }
+
+  private setupMiddleware(): void {
+    this.app.use(express.json());
+    this.app.use((req: Request, res: Response, next: NextFunction) => {
+      const start = Date.now();
+      res.on('finish', () => {
+        const duration = Date.now() - start;
+        this.addLog('info', `${req.method} ${req.path} ${res.statusCode} ${duration}ms`, 'http');
+      });
+      next();
+    });
+  }
+
+  private setupRoutes(): void {
+    // Health check
+    this.app.get('/health', (req: Request, res: Response) => {
+      res.json({ status: 'ok', timestamp: new Date().toISOString() });
+    });
+
+    // API documentation
+    this.app.get('/api', (req: Request, res: Response) => {
+      res.json({
+        name: 'VSCode Server UI API',
+        version: '1.0.0',
+        endpoints: {
+          health: 'GET /health',
+          status: 'GET /api/status',
+          logs: 'GET /api/logs?limit=<n>&level=<info|warn|error|debug>',
+          errors: 'GET /api/errors',
+          connections: 'GET /api/connections',
+          process: 'GET /api/process',
+          start: 'POST /api/start {scriptPath}',
+          stop: 'POST /api/stop',
+          restart: 'POST /api/restart {scriptPath}',
+          port: 'POST /api/port {port}',
+          clearLogs: 'POST /api/logs/clear',
+          clearErrors: 'POST /api/errors/clear'
+        }
+      });
+    });
+
+    // Get server status
+    this.app.get('/api/status', (req: Request, res: Response) => {
+      res.json(this.getStatus());
+    });
+
+    // Get logs
+    this.app.get('/api/logs', (req: Request, res: Response) => {
+      const limit = parseInt(req.query.limit as string) || 100;
+      const level = req.query.level as string;
+      let logs = this.logBuffer.slice(-limit);
+      if (level) {
+        logs = logs.filter(l => l.level === level);
+      }
+      res.json({ logs, total: this.logBuffer.length });
+    });
+
+    // Get errors
+    this.app.get('/api/errors', (req: Request, res: Response) => {
+      const limit = parseInt(req.query.limit as string) || 50;
+      const errors = this.status.errors.slice(-limit);
+      res.json({ errors, total: this.status.errors.length });
+    });
+
+    // Get connections
+    this.app.get('/api/connections', (req: Request, res: Response) => {
+      res.json({ 
+        connections: this.status.connections,
+        clients: Array.from(this.clients).map((_, i) => ({ id: i + 1 }))
+      });
+    });
+
+    // Get process info
+    this.app.get('/api/process', (req: Request, res: Response) => {
+      if (!this.status.running || !this.childProcess) {
+        return res.json({ running: false, pid: null, uptime: null });
+      }
+      res.json({
+        running: true,
+        pid: this.childProcess.pid,
+        uptime: this.startTime ? Date.now() - this.startTime.getTime() : null,
+        startTime: this.startTime?.toISOString()
+      });
+    });
+
+    // Start server
+    this.app.post('/api/start', (req: Request, res: Response) => {
+      try {
+        const result = this.startServer(req.body.scriptPath);
+        res.json(result);
+      } catch (err: any) {
+        res.status(500).json({ success: false, error: err.message });
+      }
+    });
+
+    // Stop server
+    this.app.post('/api/stop', (req: Request, res: Response) => {
+      try {
+        const result = this.stopServer();
+        res.json(result);
+      } catch (err: any) {
+        res.status(500).json({ success: false, error: err.message });
+      }
+    });
+
+    // Restart server
+    this.app.post('/api/restart', (req: Request, res: Response) => {
+      try {
+        const scriptPath = req.body.scriptPath;
+        this.stopServer();
+        setTimeout(() => {
+          const result = this.startServer(scriptPath);
+          res.json(result);
+        }, 500);
+      } catch (err: any) {
+        res.status(500).json({ success: false, error: err.message });
+      }
+    });
+
+    // Change port
+    this.app.post('/api/port', (req: Request, res: Response) => {
+      const newPort = req.body.port;
+      if (!newPort || newPort < 1 || newPort > 65535) {
+        return res.status(400).json({ success: false, error: 'Puerto inválido' });
+      }
+      try {
+        const result = this.changePort(newPort);
+        res.json(result);
+      } catch (err: any) {
+        res.status(500).json({ success: false, error: err.message });
+      }
+    });
+
+    // Clear logs
+    this.app.post('/api/logs/clear', (req: Request, res: Response) => {
+      this.logBuffer = [];
+      this.status.logs = [];
+      this.broadcast({ type: 'logs', data: [] });
+      res.json({ success: true, message: 'Logs limpiados' });
+    });
+
+    // Clear errors
+    this.app.post('/api/errors/clear', (req: Request, res: Response) => {
+      this.status.errors = [];
+      this.broadcast({ type: 'status', data: this.getStatus() });
+      res.json({ success: true, message: 'Errores limpiados' });
+    });
+
+    // Serve static dashboard
+    this.app.use(express.static(path.join(__dirname, '../../dist/webview')));
+
+    // 404 handler
+    this.app.use((req: Request, res: Response) => {
+      res.status(404).json({ error: 'Endpoint no encontrado' });
+    });
+
+    // Error handler
+    this.app.use((err: Error, req: Request, res: Response, next: NextFunction) => {
+      this.addLog('error', `API Error: ${err.message}`, 'http');
+      res.status(500).json({ error: err.message });
+    });
+  }
+
+  private setupWebSocket(): void {
+    this.wss.on('connection', (ws: WebSocket) => {
+      this.clients.add(ws);
+      this.status.connections = this.clients.size;
+      this.broadcastStatus();
+
+      ws.on('close', () => {
+        this.clients.delete(ws);
+        this.status.connections = this.clients.size;
+        this.broadcastStatus();
+      });
+
+      ws.on('error', (err: Error) => {
+        this.addLog('error', `WebSocket error: ${err.message}`, 'ws');
+      });
+
+      // Send initial status
+      ws.send(JSON.stringify({ type: 'status', data: this.getStatus() }));
+    });
+  }
+
+  public getStatus(): ServerStatus {
+    return {
+      ...this.status,
+      uptime: this.startTime ? Date.now() - this.startTime.getTime() : undefined,
+      startTime: this.startTime?.toISOString()
+    };
+  }
+
+  public startServer(scriptPath?: string): { success: boolean; message: string; pid?: number } {
+    if (this.status.running) {
+      return { success: false, message: 'El servidor ya está corriendo' };
+    }
+
+    const targetScript = scriptPath || path.join(process.cwd(), 'server.js');
+    
+    if (!fs.existsSync(targetScript)) {
+      return { success: false, message: `Script no encontrado: ${targetScript}` };
+    }
+
+    try {
+      // Use a different port for the child process to avoid conflicts with dashboard
+      const childPort = this.port + 1;
+      this.childProcess = spawn('node', [targetScript], {
+        env: { ...process.env, PORT: childPort.toString() },
+        stdio: ['pipe', 'pipe', 'pipe']
+      });
+
+      let spawnError: Error | null = null;
+
+      this.childProcess.stdout?.on('data', (data: Buffer) => {
+        this.addLog('info', data.toString().trim(), 'server');
+      });
+
+      this.childProcess.stderr?.on('data', (data: Buffer) => {
+        this.addLog('error', data.toString().trim(), 'server');
+      });
+
+      this.childProcess.on('close', (code: number) => {
+        this.addLog('warn', `Servidor terminó con código ${code}`, 'manager');
+        this.status.running = false;
+        this.status.pid = undefined;
+        this.startTime = null;
+        this.broadcastStatus();
+      });
+
+      this.childProcess.on('error', (err: Error) => {
+        spawnError = err;
+        this.addLog('error', `Error spawn: ${err.message}`, 'manager');
+        this.status.errors.push(err.message);
+        if (this.status.errors.length > 50) this.status.errors.shift();
+        this.status.running = false;
+        this.broadcastStatus();
+      });
+
+      // Set status immediately but update if there's an error
+      this.status.running = true;
+      this.status.pid = this.childProcess.pid ?? undefined;
+      this.startTime = new Date();
+      this.addLog('info', `Servidor iniciado en puerto ${childPort} (PID: ${this.childProcess.pid})`, 'manager');
+      this.broadcastStatus();
+
+      // Give the process a moment to start
+      setTimeout(() => {
+        if (spawnError) {
+          return;
+        }
+        if (this.childProcess && this.childProcess.exitCode === null && this.childProcess.killed === false) {
+          // Process is running
+        } else {
+          // Process exited or errored quickly
+          if (this.status.running && !spawnError) {
+            this.status.running = false;
+            this.broadcastStatus();
+          }
+        }
+      }, 100);
+
+      return { success: true, message: 'Servidor iniciado', pid: this.childProcess.pid };
+    } catch (err: any) {
+      return { success: false, message: err.message };
+    }
+  }
+
+  public stopServer(): { success: boolean; message: string } {
+    if (!this.status.running || !this.childProcess) {
+      return { success: false, message: 'El servidor no está corriendo' };
+    }
+
+    try {
+      this.childProcess.kill('SIGTERM');
+      this.childProcess = null;
+      this.status.running = false;
+      this.status.pid = undefined;
+      this.startTime = null;
+      this.addLog('info', 'Servidor detenido', 'manager');
+      this.broadcastStatus();
+      return { success: true, message: 'Servidor detenido' };
+    } catch (err: any) {
+      return { success: false, message: err.message };
+    }
+  }
+
+  public changePort(newPort: number): { success: boolean; message: string } {
+    if (this.status.running) {
+      return { success: false, message: 'Detén el servidor antes de cambiar el puerto' };
+    }
+    this.port = newPort;
+    this.status.port = newPort;
+    this.addLog('info', `Puerto cambiado a ${newPort}`, 'manager');
+    this.broadcastStatus();
+    return { success: true, message: `Puerto cambiado a ${newPort}` };
+  }
+
+  private addLog(level: LogEntry['level'], message: string, source?: string): void {
+    const entry: LogEntry = {
+      timestamp: new Date(),
+      level,
+      message,
+      source
+    };
+
+    this.logBuffer.push(entry);
+    if (this.logBuffer.length > this.maxLogEntries) {
+      this.logBuffer.shift();
+    }
+
+    this.status.logs = this.logBuffer.slice(-100);
+
+    if (level === 'error') {
+      this.status.errors.push(message);
+      if (this.status.errors.length > 50) this.status.errors.shift();
+    }
+
+    this.broadcast({ type: 'logs', data: [entry] });
+  }
+
+  private broadcast(message: ClientMessage): void {
+    const data = JSON.stringify(message);
+    this.clients.forEach(client => {
+      if (client.readyState === WebSocket.OPEN) {
+        client.send(data);
+      }
+    });
+  }
+
+  private broadcastStatus(): void {
+    this.broadcast({ type: 'status', data: this.getStatus() });
+  }
+
+  public listen(): Promise<void> {
+    return new Promise((resolve) => {
+      this.httpServer.listen(this.port, () => {
+        this.addLog('info', `Dashboard escuchando en http://localhost:${this.port}`, 'manager');
+        resolve();
+      });
+    });
+  }
+
+  public getPort(): number {
+    return this.port;
+  }
+}
+
+// Demo server that can be spawned
+export function createDemoServer(): express.Application {
+  const app = express();
+  app.use(express.json());
+
+  let requestCount = 0;
+
+  app.get('/', (req: Request, res: Response) => {
+    requestCount++;
+    res.json({ 
+      message: 'Demo Server Running', 
+      timestamp: new Date().toISOString(),
+      requests: requestCount 
+    });
+  });
+
+  app.get('/api/users', (req: Request, res: Response) => {
+    res.json([{ id: 1, name: 'User 1' }, { id: 2, name: 'User 2' }]);
+  });
+
+  app.post('/api/echo', (req: Request, res: Response) => {
+    res.json({ echo: req.body });
+  });
+
+  app.get('/error', (req: Request, res: Response) => {
+    throw new Error('Test error for logging');
+  });
+
+  return app;
+}
